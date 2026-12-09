@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Wine builds that cannot initialize mimalloc v3 can use v2 with the same allocator API.
+mimalloc-v2 = ["mimalloc/v2"]
+
 # mimalloc's C is built by `cc` with the C compiler `.cargo/config.toml`
 # names for the target (`tools/macos/gnullvm-cc.sh` on the Mac).
 [target.'cfg(windows)'.dependencies]
