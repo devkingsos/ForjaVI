@@ -25,6 +25,8 @@ It installs anything missing through Homebrew, builds Wine from CrossOver's sour
 
 ## 3. Build ForjaVI and the Metal bridge
 
+If even `victory.exe config` aborts with `memory allocation of 24 bytes failed` under MetalSharp Wine, set `export VICTORY_MIMALLOC_V2=1` before using the launch scripts. This builds the player with mimalloc v2. For an already built player, `VICTORY_ALLOC=system` selects the Windows heap without rebuilding.
+
 ```bash
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 nice -n 10 cargo build --release -j4 -p victory --target x86_64-pc-windows-gnullvm

@@ -44,11 +44,14 @@ if [ -z "${VICTORY_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
         export DXC_LIB VICTORY_HELPER_DXC="$helper"
     fi
 fi
+features=""
 if [ "${VICTORY_DIAGNOSTICS:-0}" = 1 ]; then
-    cargo build --quiet --release -p victory --features diagnostics --target "$TARGET"
-else
-    cargo build --quiet --release -p victory --target "$TARGET"
+    features=diagnostics
 fi
+if [ "${VICTORY_MIMALLOC_V2:-0}" = 1 ]; then
+    features="${features:+$features,}victory-alloc/mimalloc-v2"
+fi
+cargo build --quiet --release -p victory --features "$features" --target "$TARGET"
 # Ask Cargo where it built the executable, including any configured target directory.
 metadata=$(cargo metadata --format-version 1 --no-deps)
 target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
