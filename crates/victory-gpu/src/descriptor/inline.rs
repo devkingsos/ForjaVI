@@ -96,12 +96,40 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
-/// A placed view's shape and its address.
-fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+/// With `VICTORY_VIEW_INLINE=all`, `VICTORY_BUFFER_SHAPE_PADDING=1` leaves
+/// ABI padding out of buffer keys (after macbox-gdk 8747af9). Other view
+/// kinds still round-trip every word.
+fn buffer_shape_padding() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BUFFER_SHAPE_PADDING").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Split out the address before interning a placed view.
+fn shape_of(
+    unordered: bool,
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+    clear_padding: bool,
+) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
-    ((unordered, *resource, rest), u64::from(desc[10]) | u64::from(desc[11]) << 32)
+    let mut key = *resource;
+    if clear_padding && resource[0] == 1 && desc[1] == 1 {
+        // D3D12_RESOURCE_DESC: before Alignment and after Flags.
+        key[1] = 0;
+        key[13] = 0;
+        // The SRV union starts at byte 16. For a UAV, word 3 is live
+        // (the high half of FirstElement). Both buffer views end at byte 36.
+        if !unordered {
+            rest[3] = 0;
+        }
+        rest[9] = 0;
+    }
+    (
+        (unordered, key, rest),
+        u64::from(desc[10]) | u64::from(desc[11]) << 32,
+    )
 }
 
 /// The number of `shape`, a new one if it is not there yet; `None` when the
@@ -130,7 +158,7 @@ pub(super) fn words(view: &View, placed: bool) -> Option<[u32; 2]> {
     match view {
         View::Constant(address, size) => constant_words(*address, *size),
         View::Placed(unordered, resource, desc) if placed => {
-            let (shape, address) = shape_of(*unordered, resource, desc);
+            let (shape, address) = shape_of(*unordered, resource, desc, buffer_shape_padding());
             if address >> PLACED_ADDRESS_BITS != 0 {
                 return None;
             }
@@ -233,6 +261,82 @@ mod tests {
         assert_eq!(view_of(i, generation), Some(view(true, desc)));
         (desc[10], desc[11]) = (0, 0x100);
         assert_eq!(words(&view(false, desc), true), None, "past 1 TiB");
+    }
+
+    #[test]
+    fn placed_buffer_padding_does_not_multiply_shapes() {
+        let mut resource = [0u32; 14];
+        resource[0] = 1; // BUFFER
+        resource[4] = 65536;
+        let mut desc = [0u32; 16];
+        desc[1] = 1; // BUFFER
+        desc[6] = 64;
+        let mut unique = std::collections::BTreeSet::new();
+        for n in 0..4096u32 {
+            resource[1] = n;
+            resource[13] = n.rotate_left(5);
+            desc[3] = n.rotate_left(11);
+            desc[9] = n.rotate_left(17);
+            desc[10] = n * 256;
+            let (shape, address) = shape_of(false, &resource, &desc, true);
+            assert_eq!(address, u64::from(n) * 256);
+            unique.insert(shape);
+        }
+        assert_eq!(unique.len(), 1);
+
+        // Exercise the record writer and reader with the process switch both
+        // ways by running this test in separate processes.
+        let raw = View::Placed(false, resource, desc);
+        let [i, generation] = words(&raw, true).expect("fits");
+        if buffer_shape_padding() {
+            resource[1] = 0;
+            resource[13] = 0;
+            desc[3] = 0;
+            desc[9] = 0;
+        }
+        assert_eq!(
+            view_of(i, generation),
+            Some(View::Placed(false, resource, desc))
+        );
+    }
+
+    #[test]
+    fn buffer_shape_keys_keep_live_fields_and_other_views() {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut desc = [0u32; 16];
+        desc[1] = 1;
+        for unordered in [true, false] {
+            let clean = shape_of(unordered, &resource, &desc, true);
+            for i in 0..resource.len() {
+                let mut changed = resource;
+                changed[i] ^= 2;
+                assert_eq!(
+                    shape_of(unordered, &changed, &desc, true) == clean,
+                    matches!(i, 1 | 13)
+                );
+                assert_ne!(shape_of(unordered, &changed, &desc, false), clean);
+            }
+            for i in 0..desc.len() {
+                let mut changed = desc;
+                changed[i] ^= 2;
+                let padding = i == 9 || (i == 3 && !unordered);
+                assert_eq!(
+                    shape_of(unordered, &resource, &changed, true) == clean,
+                    padding
+                );
+                assert_ne!(shape_of(unordered, &resource, &changed, false), clean);
+            }
+        }
+        desc[9] = 42;
+        for (dimension, view) in [(3, 4), (1, 4), (3, 1)] {
+            resource[0] = dimension;
+            desc[1] = view;
+            assert_eq!(
+                shape_of(false, &resource, &desc, true),
+                shape_of(false, &resource, &desc, false)
+            );
+        }
     }
 
     /// Other views are never named whole, and a table record's words read
